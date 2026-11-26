@@ -282,9 +282,11 @@ static Standard_Boolean TryMakeLine(const Handle(Geom2d_Curve)& thePCurve,
   return Standard_True;
 }
 
-static void RemoveEdgeFromMap(const TopoDS_Edge&                         theEdge,
+// @return True if the edge was removed, false otherwise.
+static bool RemoveEdgeFromMap(const TopoDS_Edge&                         theEdge,
                               TopTools_IndexedDataMapOfShapeListOfShape& theVEmap)
 {
+  bool          anIsRemoved = false;
   TopoDS_Vertex VV[2];
   TopExp::Vertices(theEdge, VV[0], VV[1]);
   for (Standard_Integer i = 0; i < 2; i++)
@@ -297,11 +299,17 @@ static void RemoveEdgeFromMap(const TopoDS_Edge&                         theEdge
     {
       const TopoDS_Shape& anEdge = itl.Value();
       if (anEdge.IsSame(theEdge))
+      {
+        anIsRemoved = true;
         Elist.Remove(itl);
+      }
       else
+      {
         itl.Next();
+      }
     }
   }
+  return anIsRemoved;
 }
 
 static Standard_Real ComputeMinEdgeSize(const TopTools_SequenceOfShape& theEdges,
@@ -562,7 +570,10 @@ static void RelocatePCurvesToNewUorigin(
 
     for (;;) // collect pcurves of a contour
     {
-      RemoveEdgeFromMap(CurEdge, theVEmap);
+      if (!RemoveEdgeFromMap(CurEdge, theVEmap))
+      {
+        break; // end of contour in 2d
+      }
       theUsedEdges.Add(CurEdge);
       TopoDS_Vertex CurVertex = (anOr == TopAbs_FORWARD)
                                   ? TopExp::LastVertex(CurEdge, Standard_True)
@@ -975,65 +986,55 @@ static void TransformPCurves(const TopoDS_Face&   theRefFace,
   if (RefSurf->IsKind(STANDARD_TYPE(Geom_RectangularTrimmedSurface)))
     RefSurf = (Handle(Geom_RectangularTrimmedSurface)::DownCast(RefSurf))->BasisSurface();
 
-  Handle(Geom_Surface) SurfFace = BRep_Tool::Surface(theFace);
-  if (SurfFace->IsKind(STANDARD_TYPE(Geom_RectangularTrimmedSurface)))
-    SurfFace = (Handle(Geom_RectangularTrimmedSurface)::DownCast(SurfFace))->BasisSurface();
+  Handle(Geom_Surface) CurSurf = BRep_Tool::Surface(theFace);
+  if (CurSurf->IsKind(STANDARD_TYPE(Geom_RectangularTrimmedSurface)))
+    CurSurf = (Handle(Geom_RectangularTrimmedSurface)::DownCast(CurSurf))->BasisSurface();
 
   Standard_Boolean ToModify = Standard_False, ToTranslate = Standard_False,
-                   ToRotate = Standard_False, X_Reverse = Standard_False,
-                   Y_Reverse = Standard_False, ToProject = Standard_False;
+                   ToRotate = Standard_False, U_Reverse = Standard_False,
+                   V_Reverse = Standard_False, ToProject = Standard_False;
 
   Standard_Real aTranslation = 0., anAngle = 0.;
 
   // Get axes of surface of face and of surface of RefFace
-  Handle(Geom_ElementarySurface) ElemSurfFace = Handle(Geom_ElementarySurface)::DownCast(SurfFace);
-  Handle(Geom_ElementarySurface) ElemRefSurf  = Handle(Geom_ElementarySurface)::DownCast(RefSurf);
+  Handle(Geom_ElementarySurface) ElemCurSurf = Handle(Geom_ElementarySurface)::DownCast(CurSurf);
+  Handle(Geom_ElementarySurface) ElemRefSurf = Handle(Geom_ElementarySurface)::DownCast(RefSurf);
 
-  if (!ElemSurfFace.IsNull() && !ElemRefSurf.IsNull())
+  if (!ElemCurSurf.IsNull() && !ElemRefSurf.IsNull())
   {
-    gp_Ax3 AxisOfSurfFace = ElemSurfFace->Position();
-    gp_Ax3 AxisOfRefSurf  = ElemRefSurf->Position();
+    gp_Ax3 AxisOfCurSurf = ElemCurSurf->Position();
+    gp_Ax3 AxisOfRefSurf = ElemRefSurf->Position();
 
     gp_Pnt OriginRefSurf = AxisOfRefSurf.Location();
 
-    Standard_Real aParam = ElCLib::LineParameter(AxisOfSurfFace.Axis(), OriginRefSurf);
+    Standard_Real aParam = ElCLib::LineParameter(AxisOfCurSurf.Axis(), OriginRefSurf);
 
     if (Abs(aParam) > Precision::PConfusion())
       aTranslation = -aParam;
 
-    gp_Dir VdirSurfFace = AxisOfSurfFace.Direction();
-    gp_Dir VdirRefSurf  = AxisOfRefSurf.Direction();
-    gp_Dir XdirSurfFace = AxisOfSurfFace.XDirection();
-    gp_Dir XdirRefSurf  = AxisOfRefSurf.XDirection();
+    gp_Dir VdirCurSurf = AxisOfCurSurf.Direction();
+    gp_Dir VdirRefSurf = AxisOfRefSurf.Direction();
+    gp_Dir XdirCurSurf = AxisOfCurSurf.XDirection();
+    gp_Dir XdirRefSurf = AxisOfRefSurf.XDirection();
+    gp_Dir YdirCurSurf = AxisOfCurSurf.YDirection();
+    gp_Dir YdirRefSurf = AxisOfRefSurf.YDirection();
 
-    gp_Dir CrossProd1 = AxisOfRefSurf.XDirection() ^ AxisOfRefSurf.YDirection();
-    gp_Dir CrossProd2 = AxisOfSurfFace.XDirection() ^ AxisOfSurfFace.YDirection();
-    if (CrossProd1 * CrossProd2 < 0.)
-      X_Reverse = Standard_True;
+    V_Reverse = (VdirCurSurf * VdirRefSurf) < 0.;
 
-    Standard_Real ScalProd = VdirSurfFace * VdirRefSurf;
-    if (ScalProd < 0.)
-      Y_Reverse = Standard_True;
+    gp_Dir CrossProdRef = XdirRefSurf ^ YdirRefSurf;
+    gp_Dir CrossProdCur = XdirCurSurf ^ YdirCurSurf;
 
-    if (!X_Reverse && !Y_Reverse)
-    {
-      gp_Dir DirRef = VdirRefSurf;
-      if (!AxisOfRefSurf.Direct())
-        DirRef.Reverse();
-      anAngle = XdirRefSurf.AngleWithRef(XdirSurfFace, DirRef);
-    }
-    else
-      anAngle = XdirRefSurf.Angle(XdirSurfFace);
+    U_Reverse = (CrossProdRef * CrossProdCur) < 0.;
 
-    ToRotate = (Abs(anAngle) > Precision::PConfusion());
+    anAngle = XdirRefSurf.AngleWithRef(XdirCurSurf, CrossProdRef);
 
+    ToRotate    = (Abs(anAngle) > Precision::PConfusion());
     ToTranslate = (Abs(aTranslation) > Precision::PConfusion());
-
-    ToModify = ToTranslate || ToRotate || X_Reverse || Y_Reverse;
+    ToModify    = ToTranslate || ToRotate || U_Reverse || V_Reverse;
   }
   else
   {
-    if (!SameSurf(RefSurf, SurfFace))
+    if (!SameSurf(RefSurf, CurSurf))
     {
       ToProject = Standard_True;
     }
@@ -1091,9 +1092,9 @@ static void TransformPCurves(const TopoDS_Face&   theRefFace,
       }
       if (ToTranslate)
         NewPCurves[ii]->Translate(gp_Vec2d(0., aTranslation));
-      if (Y_Reverse)
+      if (V_Reverse)
         NewPCurves[ii]->Mirror(gp::OX2d());
-      if (X_Reverse)
+      if (U_Reverse)
       {
         NewPCurves[ii]->Mirror(gp::OY2d());
         NewPCurves[ii]->Translate(gp_Vec2d(2 * M_PI, 0.));
@@ -2984,7 +2985,6 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
   TopExp_Explorer exp;
   for (exp.Init(theInpShape, TopAbs_FACE); exp.More(); exp.Next())
   {
-
     TopoDS_Face aFace = TopoDS::Face(exp.Current());
 
     if (aProcessed.Contains(aFace))
@@ -3401,6 +3401,7 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
       aBaseSurface->Bounds(aSurfMin[0], aSurfMax[0], aSurfMin[1], aSurfMax[1]);
 
       for (Standard_Integer ii = 0; ii < 2; ii++)
+      {
         if (aPeriods[ii] != 0.)
         {
           // if seam edge exists, do nothing
@@ -3425,7 +3426,9 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
             }
 
             if (aMaxCoord - aMinCoord > aPeriods[ii] - 1.e-5)
+            {
               anIsSeamFound[ii] = Standard_True;
+            }
             else if (aNumberOfIntervals == 2)
             {
               TopTools_MapOfShape                                     UsedEdges;
@@ -3512,6 +3515,7 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
             } // else (Umax - Umin < Uperiod - 1.e-5, no Useam)
           } // if (!UseamFound)
         } // if (Uperiod != 0.)
+      }
       UseamFound = anIsSeamFound[0];
       VseamFound = anIsSeamFound[1];
       ////////////////////////////////////
@@ -3602,10 +3606,9 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
           gp_Pnt2d    NextPoint;
 
           TopTools_ListOfShape Elist;
-          // const TopTools_ListOfShape& Elist = VEmap.FindFromKey(CurVertex);
           if (VEmap.Contains(CurVertex))
             Elist = VEmap.FindFromKey(CurVertex);
-          TopTools_ListIteratorOfListOfShape itl(Elist);
+
           if (Elist.IsEmpty())
           {
             if (CurVertex.IsSame(StartVertex))
@@ -3636,6 +3639,7 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
             }
           }
 
+          TopTools_ListIteratorOfListOfShape itl(Elist);
           if (NextEdge.IsNull())
           {
             Standard_Boolean EndOfWire = Standard_False;
@@ -3656,8 +3660,11 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
                 continue;
               TmpElist.Append(anEdge);
             }
+
             if (TmpElist.Extent() <= 1 || (Uperiod != 0. || Vperiod != 0))
+            {
               TrueElist.Assign(TmpElist);
+            }
             else
             {
               // we must choose the closest direction - the biggest angle
@@ -3704,12 +3711,17 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
               gp_Pnt2d      aPoint = aPCurve->Value(aParam);
               Standard_Real DiffU  = Abs(aPoint.X() - CurPoint.X());
               Standard_Real DiffV  = Abs(aPoint.Y() - CurPoint.Y());
+
               if (Uperiod != 0. && DiffU > CoordTol
                   && Abs(DiffU - Uperiod) > CoordTol) // may be it is a deg.vertex
+              {
                 continue;
+              }
               if (Vperiod != 0. && DiffV > CoordTol
                   && Abs(DiffV - Vperiod) > CoordTol) // may be it is a deg.vertex
+              {
                 continue;
+              }
 
               // Check: may be <CurPoint> and <aPoint> are on Period from each other
               if ((Uperiod != 0. && DiffU > Uperiod / 2)
@@ -3772,7 +3784,9 @@ void ShapeUpgrade_UnifySameDomain::IntUnifyFaces(
               }
             }
             else
+            {
               return;
+            }
           }
           CurPoint  = NextPoint;
           CurEdge   = NextEdge;
