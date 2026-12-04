@@ -69,6 +69,7 @@
 #include <GeomLib.hxx>
 #include <GeomLib_IsPlanarSurface.hxx>
 #include <gp_Cone.hxx>
+#include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
 #include <GProp_GProps.hxx>
 #include <IntTools_FClass2d.hxx>
@@ -76,6 +77,7 @@
 #include <Precision.hxx>
 #include <Standard_ConstructionError.hxx>
 #include <Standard_NotImplemented.hxx>
+#include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
@@ -87,6 +89,7 @@
 #include <TopoDS_Solid.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
+#include <TopTools_DataMapOfShapeListOfShape.hxx>
 #include <TopTools_DataMapOfShapeShape.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_ListOfShape.hxx>
@@ -96,8 +99,14 @@
 #include <NCollection_Vector.hxx>
 #include <NCollection_IncAllocator.hxx>
 //
+#include <BOPAlgo_Builder.hxx>
 #include <BOPAlgo_MakerVolume.hxx>
 #include <BOPTools_AlgoTools.hxx>
+#include <BRepAlgoAPI_Cut.hxx>
+#include <BRepAdaptor_Surface.hxx>
+#include <BRepTopAdaptor_FClass2d.hxx>
+#include <ShapeExtend_Status.hxx>
+#include <ShapeFix_Wire.hxx>
 
 #include <stdio.h>
 // POP for NT
@@ -643,6 +652,8 @@ BRepOffset_MakeOffset::BRepOffset_MakeOffset(const TopoDS_Shape&          S,
   myIsLinearizationAllowed = Standard_True;
 
   MakeOffsetShape(theRange);
+  if (myThickening && myDone)
+    RepairOverlappingWires();
 }
 
 //=================================================================================================
@@ -1082,12 +1093,16 @@ void BRepOffset_MakeOffset::MakeOffsetShape(const Message_ProgressRange& theRang
 
 void BRepOffset_MakeOffset::MakeThickSolid(const Message_ProgressRange& theRange)
 {
+  Message_ProgressScope aPS(theRange, NULL, 2);
+  // MakeOffsetShape() modifies the map, keep the user values for the fallback
+  TopTools_DataMapOfShapeReal aFaceOffset;
+  aFaceOffset.Assign(myFaceOffset);
   //--------------------------------------------------------------
   // Construction of shell parallel to shell (initial without cap).
   //--------------------------------------------------------------
-  MakeOffsetShape(theRange);
+  MakeOffsetShape(aPS.Next());
 
-  if (!myDone)
+  if (!myDone && (myError == BRepOffset_UserBreak || myFaces.IsEmpty()))
   {
     // Save return code and myDone state.
     return;
@@ -1097,7 +1112,8 @@ void BRepOffset_MakeOffset::MakeThickSolid(const Message_ProgressRange& theRange
   // Construction of a solid with the initial shell, parallel shell
   // limited by caps.
   //--------------------------------------------------------------------
-  if (!myFaces.IsEmpty())
+  Standard_Boolean isGlued = myDone;
+  if (isGlued && !myFaces.IsEmpty())
   {
     TopoDS_Solid     Res;
     TopExp_Explorer  exp;
@@ -1134,44 +1150,236 @@ void BRepOffset_MakeOffset::MakeThickSolid(const Message_ProgressRange& theRange
     }
 #endif
 
-    if (YaResult == 0)
+    isGlued = YaResult;
+    if (isGlued)
     {
-      myDone  = Standard_False;
-      myError = BRepOffset_UnknownError;
-      return;
+      TopoDS_Shape aShells = Glue.Shells();
+      for (exp.Init(aShells, TopAbs_SHELL); exp.More() && isGlued; exp.Next())
+      {
+        // an open shell means initial and offset shells could not be joined,
+        // e.g. when the opening crosses a concave edge of a closing face
+        isGlued = BRep_Tool::IsClosed(exp.Current());
+        B.Add(Res, exp.Current());
+      }
     }
-
-    myOffsetShape = Glue.Shells();
-    for (exp.Init(myOffsetShape, TopAbs_SHELL); exp.More(); exp.Next())
+    if (isGlued)
     {
-      B.Add(Res, exp.Current());
+      Res.Closed(Standard_True);
+      // Test of Validity of the result of thick Solid
+      // more face than the initial solid.
+      Standard_Integer NbOF = 0;
+      for (exp.Init(Res, TopAbs_FACE); exp.More(); exp.Next())
+      {
+        NbOF++;
+      }
+      // NbOF == NbF: the offset shell collapsed to the caps only
+      isGlued = (NbOF > NbF);
     }
-    Res.Closed(Standard_True);
-    myOffsetShape = Res;
-
-    // Test of Validity of the result of thick Solid
-    // more face than the initial solid.
-    Standard_Integer NbOF = 0;
-    for (exp.Init(myOffsetShape, TopAbs_FACE); exp.More(); exp.Next())
+    if (isGlued)
     {
-      NbOF++;
-    }
-    if (NbOF < NbF)
-    {
-      myDone  = Standard_False;
-      myError = BRepOffset_UnknownError;
-      return;
-    }
-    if (NbOF == NbF)
-    {
-      myOffset = 0;
+      myOffsetShape = Res;
     }
   }
 
+  if (!isGlued)
+  {
+    const BRepOffset_Error aFirstError = myError;
+    myDone = MakeThickSolidByCut(aFaceOffset, aPS.Next());
+    if (myDone)
+    {
+      myError = BRepOffset_NoError;
+      RepairOverlappingWires();
+    }
+    else if (aFirstError != BRepOffset_NoError)
+      myError = aFirstError;
+    else
+      myError = BRepOffset_UnknownError;
+    return;
+  }
+
+  RepairOverlappingWires();
   if (myOffset > 0)
     myOffsetShape.Reverse();
 
   myDone = Standard_True;
+}
+
+//=======================================================================
+// function : UpdateImageByCut
+// purpose  : Maps the images of <theSrc> into the result of <theCut>
+//=======================================================================
+static void UpdateImageByCut(const BRepAlgo_Image&               theSrc,
+                             const TopTools_DataMapOfShapeShape& theRootsMap,
+                             const TopTools_MapOfShape&          theRootsToSkip,
+                             BRepAlgoAPI_Cut&                    theCut,
+                             const Standard_Boolean              theToReverse,
+                             BRepAlgo_Image&                     theDst)
+{
+  for (TopTools_ListIteratorOfListOfShape itR(theSrc.Roots()); itR.More(); itR.Next())
+  {
+    const TopoDS_Shape& aSrcRoot = itR.Value();
+    if (theRootsToSkip.Contains(aSrcRoot) || !theSrc.HasImage(aSrcRoot))
+      continue;
+    const TopoDS_Shape* pRoot = theRootsMap.Seek(aSrcRoot);
+    const TopoDS_Shape& aRoot = pRoot ? *pRoot : aSrcRoot;
+
+    TopTools_ListOfShape aLIm, aLNew;
+    theSrc.LastImage(aSrcRoot, aLIm);
+    for (TopTools_ListIteratorOfListOfShape itIm(aLIm); itIm.More(); itIm.Next())
+    {
+      const TopoDS_Shape&         anIm  = itIm.Value();
+      const TopTools_ListOfShape& aLMod = theCut.Modified(anIm);
+      if (!aLMod.IsEmpty())
+      {
+        for (TopTools_ListIteratorOfListOfShape itM(aLMod); itM.More(); itM.Next())
+          aLNew.Append(theToReverse ? itM.Value().Reversed() : itM.Value());
+      }
+      else if (!theCut.IsDeleted(anIm))
+      {
+        aLNew.Append(theToReverse ? anIm.Reversed() : anIm);
+      }
+    }
+    if (aLNew.IsEmpty())
+      continue;
+    if (theDst.HasImage(aRoot))
+    {
+      theDst.Add(aRoot, aLNew);
+    }
+    else
+    {
+      theDst.SetRoot(aRoot);
+      theDst.Bind(aRoot, aLNew);
+    }
+  }
+}
+
+//=================================================================================================
+
+Standard_Boolean BRepOffset_MakeOffset::MakeThickSolidByCut(
+  const TopTools_DataMapOfShapeReal& theFaceOffset,
+  const Message_ProgressRange&       theRange)
+{
+  if (myThickening || myOriginalFaces.IsEmpty() || !IsSolid(myInitialShape))
+  {
+    return Standard_False;
+  }
+  Message_ProgressScope aPS(theRange, "Making thick solid by Boolean cut", 2);
+
+  // Offset of the whole solid with the closing faces kept in place
+  BRepOffset_MakeOffset anOffset;
+  anOffset.Initialize(myInitialShape,
+                      myOffset,
+                      myTol,
+                      myMode,
+                      myInter,
+                      mySelfInter,
+                      myJoin,
+                      Standard_False,
+                      myRemoveIntEdges);
+  anOffset.AllowLinearization(myIsLinearizationAllowed);
+  for (TopTools_DataMapIteratorOfDataMapOfShapeReal anIt(theFaceOffset); anIt.More(); anIt.Next())
+  {
+    anOffset.SetOffsetOnFace(TopoDS::Face(anIt.Key()), anIt.Value());
+  }
+  for (Standard_Integer i = 1; i <= myOriginalFaces.Extent(); ++i)
+  {
+    anOffset.SetOffsetOnFace(TopoDS::Face(myOriginalFaces(i)), 0.);
+  }
+  anOffset.MakeOffsetShape(aPS.Next());
+  if (!anOffset.IsDone() || !IsSolid(anOffset.Shape()))
+  {
+    return Standard_False;
+  }
+
+  TopTools_ListOfShape anArgs, aTools;
+  if (myOffset < 0.)
+  {
+    anArgs.Append(myInitialShape);
+    aTools.Append(anOffset.Shape());
+  }
+  else
+  {
+    anArgs.Append(anOffset.Shape());
+    aTools.Append(myInitialShape);
+  }
+  BRepAlgoAPI_Cut aCut;
+  aCut.SetArguments(anArgs);
+  aCut.SetTools(aTools);
+  aCut.Build(aPS.Next());
+  if (aCut.HasErrors())
+  {
+    return Standard_False;
+  }
+
+  TopExp_Explorer aExpS(aCut.Shape(), TopAbs_SOLID);
+  if (!aExpS.More())
+  {
+    return Standard_False;
+  }
+  const TopoDS_Shape aSolid = aExpS.Current();
+  aExpS.Next();
+  if (aExpS.More() || !BRepCheck_Analyzer(aSolid).IsValid())
+  {
+    return Standard_False;
+  }
+  myOffsetShape = aSolid;
+
+  //---------------------------------------------
+  // History: map the offset faces of <anOffset>
+  // and the closing faces into the result.
+  //---------------------------------------------
+  // planar faces of <anOffset> -> planar faces of this algorithm
+  TopTools_DataMapOfShapeShape aRootsMap;
+  for (TopTools_DataMapIteratorOfDataMapOfShapeShape anIt(anOffset.myFacePlanfaceMap); anIt.More();
+       anIt.Next())
+  {
+    const TopoDS_Shape* pMine = myFacePlanfaceMap.Seek(anIt.Key());
+    aRootsMap.Bind(anIt.Value(), pMine ? *pMine : anIt.Key());
+  }
+  TopTools_MapOfShape aCaps;
+  for (Standard_Integer i = 1; i <= myOriginalFaces.Extent(); ++i)
+  {
+    const TopoDS_Shape& aCap = myOriginalFaces(i);
+    aCaps.Add(aCap);
+    if (const TopoDS_Shape* pPlan = anOffset.myFacePlanfaceMap.Seek(aCap))
+      aCaps.Add(*pPlan);
+  }
+
+  myInitOffsetFace.Clear();
+  myInitOffsetEdge.Clear();
+  myResMap.Clear();
+  // Generated() and Modified() reverse the faces in case of closing faces
+  UpdateImageByCut(anOffset.myInitOffsetFace,
+                   aRootsMap,
+                   aCaps,
+                   aCut,
+                   Standard_True,
+                   myInitOffsetFace);
+  UpdateImageByCut(anOffset.myInitOffsetEdge,
+                   TopTools_DataMapOfShapeShape(),
+                   TopTools_MapOfShape(),
+                   aCut,
+                   Standard_False,
+                   myInitOffsetEdge);
+
+  // closing faces are modified by the cut of the initial solid
+  for (Standard_Integer i = 1; i <= myOriginalFaces.Extent(); ++i)
+  {
+    const TopoDS_Shape&  aCap   = myOriginalFaces(i);
+    const TopoDS_Shape*  pPlan  = myFacePlanfaceMap.Seek(aCap);
+    const TopoDS_Shape&  aRoot  = pPlan ? *pPlan : aCap;
+    TopTools_ListOfShape aLNew;
+    const TopTools_ListOfShape& aLMod = aCut.Modified(aCap);
+    for (TopTools_ListIteratorOfListOfShape itM(aLMod); itM.More(); itM.Next())
+      aLNew.Append(itM.Value().Reversed());
+    if (aLNew.IsEmpty() && !aCut.IsDeleted(aCap))
+      aLNew.Append(aCap.Reversed());
+    if (aLNew.IsEmpty() || myInitOffsetFace.HasImage(aRoot))
+      continue;
+    myInitOffsetFace.SetRoot(aRoot);
+    myInitOffsetFace.Bind(aRoot, aLNew);
+  }
+  return Standard_True;
 }
 
 //=================================================================================================
@@ -1193,6 +1401,369 @@ BRepOffset_Error BRepOffset_MakeOffset::Error() const
 const TopoDS_Shape& BRepOffset_MakeOffset::Shape() const
 {
   return myOffsetShape;
+}
+
+//=================================================================================================
+
+// Orders the edges of a wire and reorients them if needed. Only the edge
+// occurrences are changed, the shared edges are kept.
+static Standard_Boolean repairOrderedWire(const TopoDS_Wire& theWire,
+                                          const TopoDS_Face& theFace,
+                                          TopoDS_Wire&       theResult)
+{
+  ShapeFix_Wire aWireFix(theWire, theFace, Precision::Confusion());
+  aWireFix.ModifyTopologyMode() = Standard_False;
+  aWireFix.ModifyGeometryMode() = Standard_False;
+  aWireFix.ClosedWireMode()     = Standard_True;
+  aWireFix.FixReorder();
+  if (aWireFix.StatusReorder(ShapeExtend_FAIL))
+    return Standard_False;
+  theResult = aWireFix.Wire();
+
+  TopTools_MapOfShape anEdges;
+  Standard_Integer    anEdgeCount = 0;
+  for (TopoDS_Iterator anIt(theWire); anIt.More(); anIt.Next(), ++anEdgeCount)
+    anEdges.Add(anIt.Value());
+  TopTools_MapOfShape aFixedEdges;
+  for (TopoDS_Iterator anIt(theResult); anIt.More(); anIt.Next())
+  {
+    if (!anEdges.Contains(anIt.Value()) || !aFixedEdges.Add(anIt.Value()))
+      return Standard_False;
+  }
+  return aFixedEdges.Extent() == anEdgeCount;
+}
+
+//=================================================================================================
+
+// Normal of a planar face. BRepAdaptor_Surface ignores the face orientation,
+// so the normal is reversed for a reversed face.
+static gp_Dir repairPlaneNormal(const TopoDS_Face& theFace)
+{
+  gp_Dir aNormal = BRepAdaptor_Surface(theFace).Plane().Axis().Direction();
+  if (theFace.Orientation() == TopAbs_REVERSED)
+    aNormal.Reverse();
+  return aNormal;
+}
+
+//=================================================================================================
+
+// Bounded regions of a planar face with two wires, which touch at vertices.
+// Each region is bounded by one wire; the regions have opposite normals.
+static Standard_Boolean repairWireRegions(const TopoDS_Face&    theFace,
+                                          TopTools_ListOfShape& theRegions)
+{
+  if (BRepAdaptor_Surface(theFace).GetType() != GeomAbs_Plane)
+    return Standard_True;
+
+  TopTools_ListOfShape aWires;
+  for (TopExp_Explorer anExp(theFace, TopAbs_WIRE); anExp.More(); anExp.Next())
+    aWires.Append(anExp.Current());
+  if (aWires.Extent() != 2 || BRepCheck_Analyzer(theFace).IsValid())
+    return Standard_True;
+
+  for (TopTools_ListIteratorOfListOfShape aWIt(aWires); aWIt.More(); aWIt.Next())
+  {
+    TopoDS_Wire aWire;
+    if (!repairOrderedWire(TopoDS::Wire(aWIt.Value()), theFace, aWire))
+      return Standard_False;
+    // Keep the support surface and location: the pcurves are expressed in its coordinates.
+    BRep_Builder aBuilder;
+    TopoDS_Face  aNewFace = TopoDS::Face(theFace.EmptyCopied());
+    aBuilder.NaturalRestriction(aNewFace, Standard_False);
+    aBuilder.Add(aNewFace, aWire);
+    const TopAbs_State aState =
+      BRepTopAdaptor_FClass2d(aNewFace, Precision::Confusion()).PerformInfinitePoint();
+    if (aState == TopAbs_IN)
+    {
+      aNewFace = TopoDS::Face(theFace.EmptyCopied());
+      aBuilder.NaturalRestriction(aNewFace, Standard_False);
+      aBuilder.Add(aNewFace, aWire.Reversed());
+      aNewFace.Reverse();
+    }
+    else if (aState != TopAbs_OUT)
+      return Standard_False;
+    if (!BRepCheck_Analyzer(aNewFace).IsValid())
+      return Standard_False;
+    theRegions.Append(aNewFace);
+  }
+  return repairPlaneNormal(TopoDS::Face(theRegions.First()))
+           .Dot(repairPlaneNormal(TopoDS::Face(theRegions.Last()))) < 0.;
+}
+
+//=================================================================================================
+
+// A planar face with one wire, whose edges are not consistently oriented,
+// gets an ordered wire. Its normal is kept.
+static Standard_Boolean repairAdjacentFace(const TopoDS_Face& theFace, TopoDS_Face& theResult)
+{
+  theResult = theFace;
+  if (BRepAdaptor_Surface(theFace).GetType() != GeomAbs_Plane
+      || BRepCheck_Analyzer(theFace).IsValid())
+    return Standard_True;
+  TopExp_Explorer aWireExp(theFace, TopAbs_WIRE);
+  if (!aWireExp.More())
+    return Standard_True;
+  const TopoDS_Wire aSource = TopoDS::Wire(aWireExp.Current());
+  aWireExp.Next();
+  if (aWireExp.More())
+    return Standard_True;
+
+  TopoDS_Wire aWire;
+  if (!repairOrderedWire(aSource, theFace, aWire))
+    return Standard_False;
+  BRep_Builder aBuilder;
+  theResult = TopoDS::Face(theFace.EmptyCopied());
+  aBuilder.NaturalRestriction(theResult, Standard_False);
+  aBuilder.Add(theResult, aWire);
+  const TopAbs_State aState =
+    BRepTopAdaptor_FClass2d(theResult, Precision::Confusion()).PerformInfinitePoint();
+  if (aState == TopAbs_IN)
+  {
+    theResult = TopoDS::Face(theFace.EmptyCopied());
+    aBuilder.NaturalRestriction(theResult, Standard_False);
+    aBuilder.Add(theResult, aWire.Reversed());
+  }
+  else if (aState != TopAbs_OUT)
+    return Standard_False;
+  return BRepCheck_Analyzer(theResult).IsValid();
+}
+
+//=================================================================================================
+
+static TopTools_ListOfShape repairFaceImages(BOPAlgo_Builder& theBuilder, const TopoDS_Shape& theFace)
+{
+  TopTools_ListOfShape aFaces = theBuilder.Modified(theFace);
+  if (aFaces.IsEmpty() && !theBuilder.IsDeleted(theFace))
+    aFaces.Append(theFace);
+  return aFaces;
+}
+
+//=================================================================================================
+
+static void repairAppendFaces(const TopTools_ListOfShape& theImages,
+                              const TopTools_MapOfShape&  theExcluded,
+                              const TopoDS_Face&          theSource,
+                              TopTools_ListOfShape&       theFaces)
+{
+  for (TopTools_ListIteratorOfListOfShape anIt(theImages); anIt.More(); anIt.Next())
+  {
+    if (theExcluded.Contains(anIt.Value()))
+      continue;
+    TopoDS_Face aFace = TopoDS::Face(anIt.Value());
+    if (repairPlaneNormal(aFace).Dot(repairPlaneNormal(theSource)) < 0.)
+      aFace.Reverse();
+    theFaces.Append(aFace);
+  }
+}
+
+//=================================================================================================
+
+// Rebuilds a compound, solid or shell, replacing the faces found in theReplace.
+static TopoDS_Shape repairReplaceFaces(const TopoDS_Shape&                       theShape,
+                                       const TopTools_DataMapOfShapeListOfShape& theReplace)
+{
+  BRep_Builder aBuilder;
+  TopoDS_Shape aNew;
+  switch (theShape.ShapeType())
+  {
+    case TopAbs_COMPOUND: {
+      TopoDS_Compound aComp;
+      aBuilder.MakeCompound(aComp);
+      aNew = aComp;
+      break;
+    }
+    case TopAbs_SOLID: {
+      TopoDS_Solid aSolid;
+      aBuilder.MakeSolid(aSolid);
+      aNew = aSolid;
+      break;
+    }
+    case TopAbs_SHELL: {
+      TopoDS_Shell aShell;
+      aBuilder.MakeShell(aShell);
+      aNew = aShell;
+      break;
+    }
+    default:
+      return theShape;
+  }
+  // Replacement orientations are relative to a FORWARD source face.
+  for (TopoDS_Iterator anIt(theShape.Oriented(TopAbs_FORWARD)); anIt.More(); anIt.Next())
+  {
+    const TopoDS_Shape& aChild = anIt.Value();
+    if (aChild.ShapeType() == TopAbs_FACE)
+    {
+      if (theReplace.IsBound(aChild))
+      {
+        for (TopTools_ListIteratorOfListOfShape aFIt(theReplace.Find(aChild)); aFIt.More(); aFIt.Next())
+          aBuilder.Add(aNew,
+                       aChild.Orientation() == TopAbs_REVERSED ? aFIt.Value().Reversed()
+                                                               : aFIt.Value());
+      }
+      else
+        aBuilder.Add(aNew, aChild);
+    }
+    else
+      aBuilder.Add(aNew, repairReplaceFaces(aChild, theReplace));
+  }
+  aNew.Orientation(theShape.Orientation());
+  return aNew;
+}
+
+//=================================================================================================
+
+// General Fuse supplies the shared intersection edges, including their splits
+// in adjacent faces. Keeping only the exclusive regions implements A-B and B-A.
+static Standard_Boolean repairOverlaps(const TopoDS_Shape&                 theShape,
+                                       TopoDS_Shape&                       theResult,
+                                       TopTools_DataMapOfShapeListOfShape& theHistory)
+{
+  TopTools_DataMapOfShapeListOfShape aRegions;
+  for (TopExp_Explorer anExp(theShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    const TopoDS_Face  aFace = TopoDS::Face(anExp.Current().Oriented(TopAbs_FORWARD));
+    TopTools_ListOfShape aFaceRegions;
+    if (!repairWireRegions(aFace, aFaceRegions))
+      return Standard_False;
+    if (!aFaceRegions.IsEmpty())
+      aRegions.Bind(aFace, aFaceRegions);
+  }
+  if (aRegions.IsEmpty())
+    return Standard_False;
+
+  BOPAlgo_Builder aPartition;
+  aPartition.SetNonDestructive(Standard_True);
+  TopTools_DataMapOfShapeShape aPrepared;
+  for (TopExp_Explorer anExp(theShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    const TopoDS_Face aFace = TopoDS::Face(anExp.Current().Oriented(TopAbs_FORWARD));
+    if (aRegions.IsBound(aFace))
+    {
+      for (TopTools_ListIteratorOfListOfShape anIt(aRegions.Find(aFace)); anIt.More(); anIt.Next())
+        aPartition.AddArgument(anIt.Value());
+    }
+    else
+    {
+      TopoDS_Face aPreparedFace;
+      if (!repairAdjacentFace(aFace, aPreparedFace))
+        return Standard_False;
+      aPrepared.Bind(aFace, aPreparedFace);
+      aPartition.AddArgument(aPreparedFace);
+    }
+  }
+  aPartition.Perform();
+  if (aPartition.HasErrors())
+    return Standard_False;
+
+  TopTools_DataMapOfShapeListOfShape aReplace;
+  for (TopExp_Explorer anExp(theShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    const TopoDS_Face aFace = TopoDS::Face(anExp.Current().Oriented(TopAbs_FORWARD));
+    TopTools_ListOfShape aNewFaces;
+    if (aRegions.IsBound(aFace))
+    {
+      const TopTools_ListOfShape& aPair   = aRegions.Find(aFace);
+      const TopoDS_Face           aFirst  = TopoDS::Face(aPair.First());
+      const TopoDS_Face           aSecond = TopoDS::Face(aPair.Last());
+      const TopTools_ListOfShape  aFirstImages  = repairFaceImages(aPartition, aFirst);
+      const TopTools_ListOfShape  aSecondImages = repairFaceImages(aPartition, aSecond);
+      TopTools_MapOfShape aFirstMap, aCommon;
+      for (TopTools_ListIteratorOfListOfShape anIt(aFirstImages); anIt.More(); anIt.Next())
+        aFirstMap.Add(anIt.Value());
+      for (TopTools_ListIteratorOfListOfShape anIt(aSecondImages); anIt.More(); anIt.Next())
+        if (aFirstMap.Contains(anIt.Value()))
+          aCommon.Add(anIt.Value());
+      repairAppendFaces(aFirstImages, aCommon, aFirst, aNewFaces);
+      const Standard_Integer aFirstCount = aNewFaces.Extent();
+      repairAppendFaces(aSecondImages, aCommon, aSecond, aNewFaces);
+      if (aCommon.IsEmpty() || aFirstCount == 0 || aNewFaces.Extent() == aFirstCount)
+        return Standard_False;
+    }
+    else
+    {
+      aNewFaces = repairFaceImages(aPartition, TopoDS::Face(aPrepared.Find(aFace)));
+    }
+    aReplace.Bind(aFace, aNewFaces);
+  }
+
+  theResult = repairReplaceFaces(theShape, aReplace);
+  if (!BRepCheck_Analyzer(theResult).IsValid())
+    return Standard_False;
+
+  // History: old sub-shape -> new sub-shapes. Keys are FORWARD oriented and the
+  // images are relative to a FORWARD sub-shape.
+  TopTools_MapOfShape aFinal;
+  TopExp::MapShapes(theResult, aFinal);
+  for (TopExp_Explorer anExp(theShape, TopAbs_FACE); anExp.More(); anExp.Next())
+  {
+    const TopoDS_Shape aKey = anExp.Current().Oriented(TopAbs_FORWARD);
+    if (aReplace.IsBound(aKey))
+      theHistory.Bind(aKey, aReplace.Find(aKey));
+  }
+  for (Standard_Integer aType = TopAbs_EDGE; aType <= TopAbs_VERTEX; ++aType)
+  {
+    for (TopExp_Explorer anExp(theShape, static_cast<TopAbs_ShapeEnum>(aType)); anExp.More(); anExp.Next())
+    {
+      const TopoDS_Shape aKey = anExp.Current().Oriented(TopAbs_FORWARD);
+      if (theHistory.IsBound(aKey))
+        continue;
+      TopTools_ListOfShape anImages = aPartition.Modified(aKey);
+      if (anImages.IsEmpty() && !aPartition.IsDeleted(aKey))
+        anImages.Append(aKey);
+      TopTools_ListOfShape aFinalImages;
+      for (TopTools_ListIteratorOfListOfShape anIt(anImages); anIt.More(); anIt.Next())
+        if (aFinal.Contains(anIt.Value()))
+          aFinalImages.Append(anIt.Value());
+      if (!aFinalImages.IsEmpty())
+        theHistory.Bind(aKey, aFinalImages);
+    }
+  }
+  return Standard_True;
+}
+
+//=================================================================================================
+
+void BRepOffset_MakeOffset::RepairOverlappingWires()
+{
+  myRepairImages.Clear();
+  if (myOffsetShape.IsNull() || BRepCheck_Analyzer(myOffsetShape).IsValid())
+    return;
+
+  TopoDS_Shape                       aResult;
+  TopTools_DataMapOfShapeListOfShape aHistory;
+  if (!repairOverlaps(myOffsetShape, aResult, aHistory))
+    return;
+
+  myOffsetShape = aResult;
+  myRepairImages.Assign(aHistory);
+  myResMap.Clear();
+  TopExp::MapShapes(myOffsetShape, myResMap);
+}
+
+//=================================================================================================
+
+// Idempotent: the shapes already contained in the repaired result are kept.
+void BRepOffset_MakeOffset::RemapRepaired(TopTools_ListOfShape& theShapes) const
+{
+  if (myRepairImages.IsEmpty())
+    return;
+
+  TopTools_ListOfShape aShapes;
+  for (TopTools_ListIteratorOfListOfShape anIt(theShapes); anIt.More(); anIt.Next())
+  {
+    const TopoDS_Shape& aShape = anIt.Value();
+    if (myResMap.Contains(aShape) || !myRepairImages.IsBound(aShape))
+    {
+      aShapes.Append(aShape);
+      continue;
+    }
+    for (TopTools_ListIteratorOfListOfShape anImIt(myRepairImages.Find(aShape)); anImIt.More(); anImIt.Next())
+    {
+      const TopoDS_Shape& anImage = anImIt.Value();
+      aShapes.Append(aShape.Orientation() == TopAbs_REVERSED ? anImage.Reversed() : anImage);
+    }
+  }
+  theShapes = aShapes;
 }
 
 //=================================================================================================
@@ -5146,6 +5717,7 @@ const TopTools_ListOfShape& BRepOffset_MakeOffset::Generated(const TopoDS_Shape&
       if (!myFaces.Contains(aS) && myInitOffsetFace.HasImage(aS))
       {
         myInitOffsetFace.LastImage(aS, myGenerated);
+        RemapRepaired(myGenerated);
 
         if (!myFaces.IsEmpty())
         {
@@ -5167,6 +5739,7 @@ const TopTools_ListOfShape& BRepOffset_MakeOffset::Generated(const TopoDS_Shape&
       break;
   }
 
+  RemapRepaired(myGenerated);
   if (myResMap.IsEmpty())
     TopExp::MapShapes(myOffsetShape, myResMap);
 
@@ -5197,6 +5770,7 @@ const TopTools_ListOfShape& BRepOffset_MakeOffset::Modified(const TopoDS_Shape& 
     if (myFaces.Contains(aS) && myInitOffsetFace.HasImage(aS))
     {
       myInitOffsetFace.LastImage(aS, myGenerated);
+      RemapRepaired(myGenerated);
 
       if (!myFaces.IsEmpty())
       {

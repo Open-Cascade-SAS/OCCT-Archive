@@ -96,6 +96,7 @@ const TopTools_ListOfShape& BRepOffsetAPI_MakeThickSolid::Modified(const TopoDS_
     if (myOffsetShape.ClosingFaces().Contains(F))
     {
       myOffsetShape.OffsetFacesFromShapes().LastImage(F, myGenerated);
+      myOffsetShape.RemapRepaired(myGenerated);
 
       // Reverse generated shapes in case of small solids.
       // Useful only for faces without influence on others.

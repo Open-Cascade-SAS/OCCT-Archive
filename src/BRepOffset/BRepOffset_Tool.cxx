@@ -3295,7 +3295,7 @@ Standard_Boolean BRepOffset_Tool::EnLargeFace(const TopoDS_Face&     F,
   {
     UU1 = VV1 = -TheInfini;
     UU2 = VV2 = TheInfini;
-    coeff     = 0.25;
+    coeff     = 0.5;
   }
   else
   {

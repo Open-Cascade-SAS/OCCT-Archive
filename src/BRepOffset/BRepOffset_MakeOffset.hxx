@@ -29,6 +29,7 @@
 #include <BRepOffset_Analyse.hxx>
 #include <BRepAlgo_Image.hxx>
 #include <TopTools_ListOfShape.hxx>
+#include <TopTools_DataMapOfShapeListOfShape.hxx>
 #include <BRepOffset_Error.hxx>
 #include <BRepOffset_MakeLoops.hxx>
 #include <TopTools_MapOfShape.hxx>
@@ -131,6 +132,10 @@ public: //! @name History methods
   //! Returns the list of shapes modified from the shape <S>.
   Standard_EXPORT const TopTools_ListOfShape& Modified(const TopoDS_Shape& theS);
 
+  //! Replaces the shapes of the list, which were changed by the repair of
+  //! overlapping wires, with the shapes of the repaired result.
+  Standard_EXPORT void RemapRepaired(TopTools_ListOfShape& theShapes) const;
+
   //! Returns true if the shape S has been deleted.
   Standard_EXPORT Standard_Boolean IsDeleted(const TopoDS_Shape& S);
 
@@ -198,6 +203,16 @@ private:
 
   //! Private method used to correct degenerated edges on conical faces
   Standard_EXPORT void CorrectConicalFaces();
+
+  //! Splits planar faces with two wires touching at vertices into the two
+  //! independent regions, so that the result becomes valid. Does nothing if
+  //! the result is valid or cannot be repaired.
+  Standard_EXPORT void RepairOverlappingWires();
+
+  //! Builds the thick solid as Boolean cut of the initial solid and its offset
+  //! computed with zero offset on the closing faces.
+  Standard_EXPORT Standard_Boolean MakeThickSolidByCut(const TopTools_DataMapOfShapeReal& theFaceOffset,
+                                                       const Message_ProgressRange&       theRange);
 
   //! Private method used to build walls for thickening the shell
   Standard_EXPORT void MakeMissingWalls(const Message_ProgressRange& theRange);
@@ -268,6 +283,7 @@ private:
   TopTools_DataMapOfShapeShape       myFacePlanfaceMap;
   TopTools_ListOfShape               myGenerated;
   TopTools_MapOfShape                myResMap;
+  TopTools_DataMapOfShapeListOfShape myRepairImages;
 };
 
 #endif // _BRepOffset_MakeOffset_HeaderFile

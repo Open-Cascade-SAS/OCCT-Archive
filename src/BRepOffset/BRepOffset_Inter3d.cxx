@@ -38,6 +38,7 @@
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
 #include <TopoDS_Vertex.hxx>
+#include <TopTools_DataMapOfShapeListOfShape.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_MapOfShape.hxx>
 //
@@ -1000,6 +1001,25 @@ void BRepOffset_Inter3d::ConnexIntByInt(const TopoDS_Shape&                    S
   }
 }
 
+//=======================================================================
+// function : IsConnected
+// purpose  : Checks if theS shares a vertex with any shape of theLS
+//=======================================================================
+static Standard_Boolean IsConnected(const TopoDS_Shape& theS, const TopTools_ListOfShape& theLS)
+{
+  TopTools_IndexedMapOfShape aMV;
+  TopExp::MapShapes(theS, TopAbs_VERTEX, aMV);
+  for (TopTools_ListIteratorOfListOfShape aIt(theLS); aIt.More(); aIt.Next())
+  {
+    for (TopExp_Explorer aExp(aIt.Value(), TopAbs_VERTEX); aExp.More(); aExp.Next())
+    {
+      if (aMV.Contains(aExp.Current()))
+        return Standard_True;
+    }
+  }
+  return Standard_False;
+}
+
 //=================================================================================================
 
 void BRepOffset_Inter3d::ContextIntByInt(const TopTools_IndexedMapOfShape&      ContextFaces,
@@ -1045,8 +1065,13 @@ void BRepOffset_Inter3d::ContextIntByInt(const TopTools_IndexedMapOfShape&      
     const TopoDS_Face& CF = TopoDS::Face(ContextFaces(i));
     if (ExtentContext)
       WCF = TopoDS::Face(MES(CF));
-    else
+    // at concave cap edges the offset traces run beyond the cap boundary
+    else if (!BRepOffset_Tool::EnLargeFace(CF, WCF, Standard_False, Standard_False))
       WCF = CF;
+    // offset face -> its intersection edges with CF
+    TopTools_DataMapOfShapeListOfShape aDMNFInt;
+    // intersection edge -> context edges it was built for
+    TopTools_DataMapOfShapeListOfShape aDMIntE;
 
     TopTools_IndexedMapOfShape VEmap;
     TopExp::MapShapes(CF.Oriented(TopAbs_FORWARD), TopAbs_EDGE, VEmap);
@@ -1181,16 +1206,48 @@ void BRepOffset_Inter3d::ContextIntByInt(const TopTools_IndexedMapOfShape&      
         {
           NF = TopoDS::Face(MES(OF));
         }
-        if (!IsDone(NF, CF))
+        TopTools_ListOfShape LInt1, LInt2;
+        Standard_Boolean     bIntersect = !IsDone(NF, CF);
+        if (!bIntersect && bEdge)
         {
-          TopTools_ListOfShape LInt1, LInt2;
-          TopTools_ListOfShape LOE;
-          LOE.Append(OE);
-          BRepOffset_Tool::Inter3D(WCF, NF, LInt1, LInt2, Side, E, CF, F);
-          SetDone(NF, CF);
+          // The same offset face may meet CF along several non-connected
+          // edges of CF: reuse the intersection only for connected ones.
+          if (const TopTools_ListOfShape* pLInt = aDMNFInt.Seek(NF))
+          {
+            for (it.Initialize(*pLInt); it.More(); it.Next())
+            {
+              if (IsConnected(aS, aDMIntE.Find(it.Value())))
+                LInt1.Append(it.Value());
+            }
+            bIntersect = LInt1.IsEmpty();
+          }
+        }
+        if (bIntersect || !LInt1.IsEmpty())
+        {
+          if (bIntersect)
+          {
+            BRepOffset_Tool::Inter3D(WCF, NF, LInt1, LInt2, Side, E, CF, F);
+            SetDone(NF, CF);
+            if (!LInt1.IsEmpty())
+            {
+              Store(CF, NF, LInt1, LInt2);
+              TopTools_ListOfShape* pLInt = aDMNFInt.ChangeSeek(NF);
+              if (!pLInt)
+                pLInt = aDMNFInt.Bound(NF, TopTools_ListOfShape());
+              for (it.Initialize(LInt1); it.More(); it.Next())
+              {
+                pLInt->Append(it.Value());
+                aDMIntE.Bound(it.Value(), TopTools_ListOfShape())->Append(aS);
+              }
+            }
+          }
+          else
+          {
+            for (it.Initialize(LInt1); it.More(); it.Next())
+              aDMIntE.ChangeFind(it.Value()).Append(aS);
+          }
           if (!LInt1.IsEmpty())
           {
-            Store(CF, NF, LInt1, LInt2);
             if ((LInt1.Extent() == 1) && !Build.IsBound(aS))
             {
               Build.Bind(aS, LInt1.First());
